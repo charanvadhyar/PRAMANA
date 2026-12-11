@@ -3,13 +3,14 @@
 A curation pipeline that turns raw verified smart-contract sources into a licence-clean,
 deduplicated, benchmark-decontaminated training pool with full provenance.
 
-Status: v0.1. Covers downloading, licence filtering, deduplication, decontamination,
-version tags and token counts. Spec writing and compile/test verification are next.
+Status: v0.2. Covers downloading, licence filtering, deduplication, decontamination,
+version tags and token counts (`sharded`), then a compiler verification gate and
+function-level SFT pairs (`verify`). Slither and test-based checks are next.
 
 ## Install
 
 ```bash
-pip install duckdb pyarrow datasketch tokenizers huggingface_hub pytest
+pip install duckdb pyarrow datasketch tokenizers huggingface_hub py-solc-x pytest
 python -m pytest -q tests
 ```
 
@@ -44,6 +45,29 @@ python -m contract_corpus.sharded finish --work data/work \
 Pass 1 and pass 3 parallelise across CPU cores. Pass 2 keeps one MinHash (128 × 8 bytes)
 per surviving file in memory, so ~2–3M survivors need roughly 8–16 GB of RAM. Use a
 machine with 32+ GB and 16+ cores for the full run.
+
+## Verification gate and SFT pairs (after the full run)
+
+Every kept file comes from a contract Sourcify verified, so its exact compilation (all source
+files at their original paths, compiler version, settings) is on record. `verify` recompiles
+it, keeps only what type-checks, and cuts one pair per implemented function from the
+compiler's AST: the contract with that body replaced by `{ /* FILL_ME */ }`, a spec, and the
+reference body. The same splice-and-recompile check scores model outputs later
+(`verify.check_completion`).
+
+```bash
+python -m contract_corpus.verify link    --work data/work        # map files to compilations, fetch settings (column reads, no bytecode)
+python -m contract_corpus.verify sources --work data/work --raw 'data/raw/sources/*.parquet'
+python -m contract_corpus.verify pairs   --work data/work --limit 50000   # recompile a sample of compilations
+python -m contract_corpus.verify spec-requests --work data/work --out requests.jsonl [--format bedrock]
+#   ... run the batch (Anthropic Message Batches or Bedrock batch), then:
+python -m contract_corpus.verify spec-ingest --work data/work results.jsonl
+python -m contract_corpus.verify sft --work data/work --out data/sft    # train.jsonl / val.jsonl, chat format
+```
+
+Functions with NatSpec use it as the spec; the rest get an LLM-written spec. Pairs are
+deduplicated by body, bodies of 3–120 lines are kept, contexts are capped at 24K characters,
+and train/val are split by source file.
 
 ## What each stage does
 

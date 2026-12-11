@@ -1,0 +1,478 @@
+"""Verification gate and function-level pair builder (pipeline steps 5 and 6).
+
+Every kept file came from a contract that Sourcify verified, so its exact compilation
+(all source files with their original paths, compiler version, settings) is known.
+We recompile that compilation, keep only what type-checks, and cut function-level
+pairs from the compiler's AST: context (the contract with one function body removed),
+spec (the function's NatSpec, or an LLM-written spec), and the reference body.
+The same recompile-with-a-spliced-body check verifies model outputs later.
+
+  python -m contract_corpus.verify link    --work W        # pick compilations, fetch settings
+  python -m contract_corpus.verify sources --work W --raw '/content/raw/*.parquet'
+  python -m contract_corpus.verify pairs   --work W [--limit 50000]
+  python -m contract_corpus.verify spec-requests --work W --out requests.jsonl [--format bedrock]
+  python -m contract_corpus.verify spec-ingest   --work W results.jsonl [...]
+  python -m contract_corpus.verify sft     --work W --out W/sft
+
+Outputs live in W/verify/.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import urllib.request
+from collections import Counter
+from multiprocessing import Pool
+from pathlib import Path
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .normalize import exact_hash
+
+EXPORT = "https://export.sourcify.dev/"
+HOLE = "{ /* FILL_ME */ }"
+MIN_SOLC = (0, 4, 11)            # first release with --standard-json
+MAX_CONTEXT_CHARS = 24_000       # roughly 6K tokens
+BODY_LINES = (3, 120)
+SYSTEM = ("You are Pramana, a Solidity engineer. Implement the requested function so that it "
+          "meets the specification and compiles in the given contract.")
+
+
+# --------------------------------------------------------------------------- compile
+
+def _vtuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.match(r"(\d+)\.(\d+)\.(\d+)", v).groups())
+
+
+def solc_path(version: str) -> str | None:
+    """Path to a solc binary for '0.8.7+commit.e28d00a7' (installed on demand)."""
+    import solcx
+    from solcx.install import get_executable
+    v = version.split("+")[0]
+    if "nightly" in version or _vtuple(v) < MIN_SOLC:
+        return None
+    try:
+        return str(get_executable(v))
+    except Exception:
+        try:
+            solcx.install_solc(v)
+            return str(get_executable(v))
+        except Exception:
+            return None
+
+
+def settings_for_ast(raw: str | dict | None) -> dict:
+    """Keep only what affects type checking; ask for the AST and nothing else."""
+    s = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    out = {k: s[k] for k in ("evmVersion", "remappings") if s.get(k)}
+    out["outputSelection"] = {"*": {"": ["ast"]}}
+    return out
+
+
+def compile_sources(version: str, sources: dict[str, str], settings: dict, timeout: int = 180) -> dict:
+    """Run solc --standard-json. Returns {ok, error, output}."""
+    exe = solc_path(version)
+    if exe is None:
+        return dict(ok=False, error="unsupported_compiler", output=None)
+    inp = dict(language="Solidity", sources={p: {"content": c} for p, c in sources.items()}, settings=settings)
+    try:
+        r = subprocess.run([exe, "--standard-json"], input=json.dumps(inp), capture_output=True,
+                           text=True, timeout=timeout)
+        out = json.loads(r.stdout)
+    except subprocess.TimeoutExpired:
+        return dict(ok=False, error="timeout", output=None)
+    except Exception as e:  # crash, bad JSON
+        return dict(ok=False, error=f"solc_failed: {e}"[:300], output=None)
+    errs = [e for e in out.get("errors", []) if e.get("severity") == "error"]
+    if errs:
+        return dict(ok=False, error=(errs[0].get("formattedMessage") or errs[0].get("message", ""))[:500], output=out)
+    return dict(ok=True, error=None, output=out)
+
+
+def splice(content: str, start: int, length: int, new: str) -> str:
+    """Replace bytes [start, start+length) of content (solc offsets are UTF-8 bytes)."""
+    b = content.encode()
+    return (b[:start] + new.encode() + b[start + length:]).decode()
+
+
+# --------------------------------------------------------------------------- AST -> pairs
+
+def _src(node: dict) -> tuple[int, int]:
+    s, l, _ = node["src"].split(":")
+    return int(s), int(l)
+
+
+def _doc(fn: dict) -> str | None:
+    d = fn.get("documentation")
+    text = d.get("text") if isinstance(d, dict) else d
+    if not text:
+        return None
+    text = "\n".join(line.strip() for line in text.strip().splitlines()).strip()
+    return text if len(re.sub(r"@\w+", "", text).strip()) >= 15 else None
+
+
+def extract_pairs(ast: dict, content: str, meta: dict, kept_parts: list[str] | None = None) -> list[dict]:
+    """Cut one pair per implemented function/constructor of each contract or library.
+
+    meta carries provenance copied into every row (compilation_id, path, version, ...).
+    kept_parts: for flattened files, the kept part texts; a function must lie in one.
+    """
+    if not isinstance(ast, dict) or ast.get("nodeType") != "SourceUnit":
+        return []
+    b = content.encode()
+    header = "\n".join(b[slice(*(lambda s, l: (s, s + l))(*_src(n)))].decode()
+                       for n in ast.get("nodes", []) if n.get("nodeType") in ("PragmaDirective", "ImportDirective"))
+    rows = []
+    for c in ast.get("nodes", []):
+        if c.get("nodeType") != "ContractDefinition" or c.get("contractKind") not in ("contract", "library"):
+            continue
+        cs, cl = _src(c)
+        for fn in c.get("nodes", []):
+            if fn.get("nodeType") != "FunctionDefinition":
+                continue
+            kind = fn.get("kind") or ("constructor" if fn.get("isConstructor") else "function")
+            body = fn.get("body")
+            if kind not in ("function", "constructor") or not fn.get("implemented") or not body:
+                continue
+            fs, fl = _src(fn)
+            bs, bl = _src(body)
+            try:
+                body_txt = b[bs:bs + bl].decode()
+                fn_txt = b[fs:fs + fl].decode()
+                context = b[cs:bs].decode() + HOLE + b[bs + bl:cs + cl].decode()
+                signature = b[fs:bs].decode().strip()
+            except UnicodeDecodeError:
+                continue
+            n_lines = body_txt.count("\n") + 1
+            if not BODY_LINES[0] <= n_lines <= BODY_LINES[1]:
+                continue
+            context = (header + "\n\n" + context).strip()
+            if len(context) > MAX_CONTEXT_CHARS:
+                continue
+            if kept_parts is not None and not any(fn_txt in p for p in kept_parts):
+                continue
+            name = fn.get("name") or kind
+            pid = hashlib.sha1(f"{meta.get('compilation_id')}|{meta.get('path')}|{fs}".encode()).hexdigest()[:16]
+            rows.append(dict(
+                pair_id=pid, **meta, contract=c.get("name"), contract_kind=c.get("contractKind"),
+                function=name, kind=kind, visibility=fn.get("visibility"),
+                mutability=fn.get("stateMutability") or ("view" if fn.get("constant") else None),
+                signature=signature, natspec=_doc(fn), context=context, body=body_txt,
+                body_start=bs, body_len=bl, body_lines=n_lines, body_hash=exact_hash(body_txt)))
+    return rows
+
+
+# --------------------------------------------------------------------------- link
+
+def _keys(table: str) -> list[str]:
+    keys, marker = [], ""
+    while True:
+        xml = urllib.request.urlopen(f"{EXPORT}?prefix=v2/{table}/" + (f"&marker={marker}" if marker else ""),
+                                     timeout=60).read().decode()
+        keys += re.findall(r"<Key>([^<]+\.parquet)</Key>", xml)
+        m = re.search(r"<NextMarker>([^<]+)</NextMarker>", xml)
+        if not m or "<IsTruncated>true" not in xml:
+            return keys
+        marker = m.group(1)
+
+
+def cmd_link(work: Path, max_sources: int) -> None:
+    v = work / "verify"
+    (v / "ccs").mkdir(parents=True, exist_ok=True)
+    for k in _keys("compiled_contracts_sources"):  # ~2 GB, maps compilation <-> source file
+        dest = v / "ccs" / Path(k).name
+        if not dest.exists():
+            urllib.request.urlretrieve(EXPORT + k, dest)
+    con = duckdb.connect()
+    con.execute(f"""create table kept as select distinct source_hash h from read_parquet('{work}/final/*.parquet')
+                    where drop_reason is null and source_hash is not null""")
+    con.execute(f"create table m as select compilation_id, hex(source_hash) h, path from read_parquet('{v}/ccs/*.parquet')")
+    con.execute("""create table cand as select distinct compilation_id from m semi join kept using (h)""")
+    con.execute("""create table size as select compilation_id, count(*) n from m semi join cand using (compilation_id) group by 1""")
+    # each kept file -> its smallest compilation (fewest source files = cheapest recompile)
+    con.execute(f"""create table pick as select h, arg_min(compilation_id, n) compilation_id
+                    from m join size using (compilation_id) semi join kept using (h)
+                    where n <= {max_sources} group by h""")
+    con.execute("create table chosen as select distinct compilation_id from pick")
+    print("kept files:", con.execute("select count(*) from kept").fetchone()[0],
+          "linked:", con.execute("select count(*) from pick").fetchone()[0],
+          "compilations:", con.execute("select count(*) from chosen").fetchone()[0], flush=True)
+    urls = [EXPORT + k for k in _keys("compiled_contracts")]
+    con.execute("create table cc (id varchar, version varchar, language varchar, fqn varchar, settings varchar)")
+    for i in range(0, len(urls), 40):  # column projection over HTTP range reads: no bytecode downloaded
+        con.execute(f"""insert into cc select id, version, language, fully_qualified_name, compiler_settings
+                        from read_parquet({urls[i:i + 40]}) semi join chosen on id = compilation_id""")
+        print(f"settings: {min(i + 40, len(urls))}/{len(urls)} files", flush=True)
+    con.execute(f"""copy (select distinct on (id) id compilation_id, version, settings, fqn from cc
+                    where language = 'solidity' order by id) to '{v}/compilations.parquet'""")
+    con.execute(f"""copy (select compilation_id, path, h from m semi join chosen using (compilation_id))
+                    to '{v}/comp_sources.parquet'""")
+    con.execute(f"copy pick to '{v}/targets.parquet'")
+
+
+# --------------------------------------------------------------------------- sources
+
+def cmd_sources(work: Path, raw: str) -> None:
+    """Copy every needed source text, and the kept parts, into an indexed SQLite file."""
+    v = work / "verify"
+    db = v / "src.sqlite"
+    db.unlink(missing_ok=True)
+    lite = sqlite3.connect(db)
+    lite.execute("create table src (h text primary key, content text)")
+    lite.execute("create table kept (h text, part_idx int, n_parts int, content text, spdx text, licence_class text)")
+    con = duckdb.connect()
+    cur = con.execute(f"""select hex(r.source_hash), r.content from read_parquet('{raw}') r
+                          where hex(r.source_hash) in (select distinct h from read_parquet('{v}/comp_sources.parquet'))""")
+    n = 0
+    while rows := cur.fetchmany(20_000):
+        lite.executemany("insert or ignore into src values (?, ?)", rows)
+        n += len(rows)
+        print(f"sources: {n}", flush=True)
+    # whole-file parts need no text (the file is the part); flattened files keep their kept parts
+    cur = con.execute(f"""select source_hash, part_idx, n_parts, case when n_parts > 1 then content end,
+                          array_to_string(spdx_ids, ' '), licence_class
+                          from read_parquet('{work}/final/*.parquet') where drop_reason is null""")
+    while rows := cur.fetchmany(20_000):
+        lite.executemany("insert into kept values (?, ?, ?, ?, ?, ?)", rows)
+    lite.execute("create index kept_h on kept(h)")
+    lite.commit()
+    print(f"src.sqlite: {n} source files", flush=True)
+
+
+# --------------------------------------------------------------------------- pairs
+
+_LITE: sqlite3.Connection | None = None
+
+
+def _init(db: str) -> None:
+    global _LITE
+    _LITE = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+
+
+def load_compilation(lite: sqlite3.Connection, files: list[tuple[str, str]]) -> dict[str, str] | None:
+    out = {}
+    for path, h in files:
+        r = lite.execute("select content from src where h = ?", (h,)).fetchone()
+        if r is None:
+            return None
+        out[path] = r[0]
+    return out
+
+
+def _work_one(job: dict) -> tuple[dict, list[dict]]:
+    status = dict(compilation_id=job["compilation_id"], version=job["version"], ok=False, error=None, n_pairs=0)
+    sources = load_compilation(_LITE, job["files"])
+    if sources is None:
+        status["error"] = "missing_source"
+        return status, []
+    res = compile_sources(job["version"], sources, settings_for_ast(job["settings"]))
+    status["ok"], status["error"] = res["ok"], res["error"]
+    if not res["ok"]:
+        return status, []
+    pairs = []
+    for path, h in job["files"]:
+        kept = _LITE.execute("select n_parts, content, spdx, licence_class, part_idx from kept where h = ?", (h,)).fetchall()
+        if not kept:
+            continue  # a dependency, not a training file
+        parts = None if kept[0][0] == 1 else [k[1] for k in kept]
+        ast = res["output"].get("sources", {}).get(path, {}).get("ast")
+        meta = dict(compilation_id=job["compilation_id"], path=path, source_hash=h, solc=job["version"].split("+")[0],
+                    spdx=kept[0][2], licence_class=kept[0][3])
+        pairs += extract_pairs(ast, sources[path], meta, parts)
+    status["n_pairs"] = len(pairs)
+    return status, pairs
+
+
+def cmd_pairs(work: Path, limit: int | None, seed: int, batch: int, processes: int) -> None:
+    v = work / "verify"
+    con = duckdb.connect()
+    comps = con.execute(f"select compilation_id, version, settings from read_parquet('{v}/compilations.parquet') order by 1").fetchall()
+    files = {}
+    for cid, path, h in con.execute(f"select compilation_id, path, h from read_parquet('{v}/comp_sources.parquet')").fetchall():
+        files.setdefault(cid, []).append((path, h))
+    if limit and limit < len(comps):
+        comps = sorted(random.Random(seed).sample(comps, limit))
+    versions = sorted({c[1] for c in comps})
+    print(f"{len(comps)} compilations, {len(versions)} compiler versions; installing...", flush=True)
+    ok_versions = {ver for ver in versions if solc_path(ver)}
+    print(f"usable compiler versions: {len(ok_versions)}/{len(versions)}", flush=True)
+    (v / "pairs").mkdir(exist_ok=True)
+    (v / "status").mkdir(exist_ok=True)
+    for b in range(0, len(comps), batch):
+        name = f"batch_{b // batch:05d}.parquet"
+        if (v / "status" / name).exists():
+            continue
+        jobs = [dict(compilation_id=c, version=ver, settings=s, files=files.get(c, []))
+                for c, ver, s in comps[b:b + batch]]
+        statuses, pairs = [], []
+        with Pool(processes, initializer=_init, initargs=(str(v / "src.sqlite"),)) as pool:
+            for st, ps in pool.imap_unordered(_work_one, jobs, chunksize=4):
+                statuses.append(st)
+                pairs += ps
+        if pairs:
+            pq.write_table(pa.Table.from_pylist(pairs), v / "pairs" / name, compression="zstd")
+        pq.write_table(pa.Table.from_pylist(statuses), v / "status" / name, compression="zstd")
+        n_ok = sum(s["ok"] for s in statuses)
+        print(f"{name}: compiled {n_ok}/{len(statuses)}, pairs {len(pairs)}", flush=True)
+    st = con.execute(f"""select ok, coalesce(regexp_extract(error, '^(\\w+)', 1), '') e, count(*)
+                         from read_parquet('{v}/status/*.parquet') group by all order by 3 desc""").fetchall()
+    print("status:", st)
+
+
+def check_completion(work: Path, pair: dict, completion: str) -> dict:
+    """Splice a generated body into its original compilation and type-check it."""
+    v = Path(work) / "verify"
+    lite = sqlite3.connect(v / "src.sqlite")
+    con = duckdb.connect()
+    files = con.execute(f"select path, h from read_parquet('{v}/comp_sources.parquet') where compilation_id = ?",
+                        [pair["compilation_id"]]).fetchall()
+    version, settings = con.execute(f"select version, settings from read_parquet('{v}/compilations.parquet') where compilation_id = ?",
+                                    [pair["compilation_id"]]).fetchone()
+    sources = load_compilation(lite, files)
+    sources[pair["path"]] = splice(sources[pair["path"]], pair["body_start"], pair["body_len"], completion)
+    return compile_sources(version, sources, settings_for_ast(settings))
+
+
+# --------------------------------------------------------------------------- specs
+
+SPEC_PROMPT = """Below is a Solidity contract with one function body removed (marked FILL_ME), followed by the \
+removed body. Write the specification a developer would be given before implementing this function, as a \
+NatSpec comment body: @notice (what it does, one or two sentences), @dev (requirements and revert conditions, \
+state changes, events emitted, external calls, access control), then @param and @return lines.
+
+Describe behaviour, not code: do not quote the body or name its local variables. Output only the NatSpec \
+lines, without the /// or /** */ markers.
+
+Contract ({solc}):
+```solidity
+{context}
+```
+
+Function `{signature}` body:
+```solidity
+{body}
+```"""
+
+
+def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int) -> None:
+    con = duckdb.connect()
+    rows = con.execute(f"""select pair_id, solc, context, signature, body from read_parquet('{work}/verify/pairs/*.parquet')
+                           where natspec is null""").fetchall()
+    if limit and limit < len(rows):
+        rows = random.Random(seed).sample(rows, limit)
+    with open(out, "w") as f:
+        for pid, solc, context, sig, body in rows:
+            msg = [{"role": "user", "content": SPEC_PROMPT.format(solc=solc, context=context, signature=sig, body=body)}]
+            if fmt == "bedrock":
+                rec = dict(recordId=pid, modelInput=dict(anthropic_version="bedrock-2023-05-31", max_tokens=600, messages=msg))
+            else:
+                rec = dict(custom_id=pid, params=dict(model=model, max_tokens=600, messages=msg))
+            f.write(json.dumps(rec) + "\n")
+    print(f"wrote {len(rows)} requests to {out}")
+
+
+def cmd_spec_ingest(work: Path, results: list[str]) -> None:
+    got = []
+    for p in results:
+        for line in open(p):
+            r = json.loads(line)
+            if "recordId" in r:  # Bedrock batch output
+                pid, msg = r["recordId"], r.get("modelOutput")
+            else:                # Anthropic Message Batches output
+                pid = r["custom_id"]
+                msg = r["result"].get("message") if r.get("result", {}).get("type") == "succeeded" else None
+            text = "".join(c.get("text", "") for c in (msg or {}).get("content", [])).strip()
+            if text:
+                got.append(dict(pair_id=pid, llm_spec=text))
+    dest = work / "verify" / "llm_specs"
+    dest.mkdir(exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(got), dest / f"specs_{len(list(dest.glob('*.parquet'))):04d}.parquet")
+    print(f"ingested {len(got)} specs")
+
+
+# --------------------------------------------------------------------------- sft
+
+def to_messages(r: dict, spec: str) -> list[dict]:
+    user = (f"Implement the body of `{r['signature']}` in contract `{r['contract']}` (Solidity {r['solc']}).\n\n"
+            f"Specification:\n{spec}\n\n"
+            f"Contract, with the body to write marked FILL_ME:\n```solidity\n{r['context']}\n```\n\n"
+            "Reply with the function body only, from `{` to `}`.")
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user},
+            {"role": "assistant", "content": f"```solidity\n{r['body']}\n```"}]
+
+
+def cmd_sft(work: Path, out: Path, val_pct: int) -> None:
+    v = work / "verify"
+    con = duckdb.connect()
+    spec_src = f"read_parquet('{v}/llm_specs/*.parquet')" if list((v / "llm_specs").glob("*.parquet")) else \
+        "(select null::varchar pair_id, null::varchar llm_spec where false)"
+    q = f"""select p.*, s.llm_spec from read_parquet('{v}/pairs/*.parquet') p left join {spec_src} s using (pair_id)
+            where p.natspec is not null or s.llm_spec is not null"""
+    rel = con.execute(q)
+    cols = [d[0] for d in rel.description]
+    out.mkdir(parents=True, exist_ok=True)
+    seen, stats = set(), Counter()
+    with open(out / "train.jsonl", "w") as tr, open(out / "val.jsonl", "w") as va:
+        while rows := rel.fetchmany(10_000):
+            for row in rows:
+                r = dict(zip(cols, row))
+                if r["body_hash"] in seen:
+                    stats["dup_body"] += 1
+                    continue
+                seen.add(r["body_hash"])
+                spec_from = "natspec" if r["natspec"] else "llm"
+                rec = dict(messages=to_messages(r, r["natspec"] or r["llm_spec"]),
+                           meta={k: r[k] for k in ("pair_id", "compilation_id", "path", "source_hash", "contract",
+                                                   "function", "solc", "spdx", "licence_class", "body_lines")}
+                           | {"spec_from": spec_from})
+                # split by source file so no file contributes to both sides
+                split = "val" if int(r["source_hash"][-4:], 16) % 100 < val_pct else "train"
+                (va if split == "val" else tr).write(json.dumps(rec) + "\n")
+                stats[f"{split}_{spec_from}"] += 1
+    (out / "stats.json").write_text(json.dumps(stats, indent=2))
+    print(json.dumps(stats, indent=2))
+
+
+# --------------------------------------------------------------------------- cli
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("link"); a.add_argument("--max-sources", type=int, default=80)
+    a = sub.add_parser("sources"); a.add_argument("--raw", required=True)
+    a = sub.add_parser("pairs"); a.add_argument("--limit", type=int); a.add_argument("--seed", type=int, default=0)
+    a.add_argument("--batch", type=int, default=2000); a.add_argument("--processes", type=int, default=os.cpu_count() or 4)
+    a = sub.add_parser("spec-requests"); a.add_argument("--out", required=True)
+    a.add_argument("--format", choices=["anthropic", "bedrock"], default="anthropic")
+    a.add_argument("--model", default="claude-sonnet-4-5"); a.add_argument("--limit", type=int)
+    a.add_argument("--seed", type=int, default=0)
+    a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+")
+    a = sub.add_parser("sft"); a.add_argument("--out", required=True); a.add_argument("--val-pct", type=int, default=2)
+    for p in sub.choices.values():
+        p.add_argument("--work", required=True)
+    x = ap.parse_args(argv)
+    w = Path(x.work)
+    if x.cmd == "link":
+        cmd_link(w, x.max_sources)
+    elif x.cmd == "sources":
+        cmd_sources(w, x.raw)
+    elif x.cmd == "pairs":
+        cmd_pairs(w, x.limit, x.seed, x.batch, x.processes)
+    elif x.cmd == "spec-requests":
+        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed)
+    elif x.cmd == "spec-ingest":
+        cmd_spec_ingest(w, x.results)
+    elif x.cmd == "sft":
+        cmd_sft(w, Path(x.out), x.val_pct)
+
+
+if __name__ == "__main__":
+    main()
