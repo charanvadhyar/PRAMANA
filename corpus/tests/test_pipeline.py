@@ -33,6 +33,8 @@ def test_licence_classes():
     assert licence.detect("// SPDX-License-Identifier: MIT OR BUSL-1.1\ncontract A{}").licence_ok
     # a flattened file with one BUSL part is rejected as a whole
     assert not licence.detect("// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: BUSL-1.1\n").licence_ok
+    # an empty or operator-only expression must not crash; it counts as unknown
+    assert licence.detect("// SPDX-License-Identifier: ()\ncontract A{}").licence_class == "unknown"
     assert licence.detect("/* Permission is hereby granted, free of charge, to any person */ contract A{}").licence_src == "header_text"
 
 

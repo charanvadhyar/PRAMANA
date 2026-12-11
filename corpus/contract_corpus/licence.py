@@ -57,7 +57,7 @@ def _norm(tok: str) -> str:
 def _split_expr(expr: str) -> list[str]:
     """'MIT OR Apache-2.0' -> ['MIT', 'APACHE-2.0'] (AND/OR/WITH all split)."""
     parts = re.split(r"\s+(?:OR|AND|WITH)\s+", expr.strip(), flags=re.I)
-    return [_norm(p) for p in parts if p.strip()]
+    return [n for n in (_norm(p) for p in parts) if n]
 
 
 def classify_id(lid: str) -> str:
@@ -109,7 +109,9 @@ def detect(content: str, allowed: set[str] = DEFAULT_ALLOWED) -> LicenceInfo:
     for e in exprs:
         parts = _split_expr(e)
         ids.extend(parts)
-        if re.search(r"\sOR\s", e, re.I):
+        if not parts:  # e.g. "SPDX-License-Identifier: ()" or only operators
+            cls = "unknown"
+        elif re.search(r"\sOR\s", e, re.I):
             cls = min((classify_id(p) for p in parts), key=_RANK.index)
         else:
             cls = max((classify_id(p) for p in parts), key=_RANK.index)
