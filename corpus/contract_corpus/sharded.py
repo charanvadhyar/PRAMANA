@@ -60,6 +60,7 @@ def cmd_annotate(inputs: list[str], work: Path, processes: int) -> None:
 def cmd_dedup(work: Path, threshold: float, processes: int) -> None:
     parts = str(work / "parts" / "*.parquet")
     con = duckdb.connect()
+    print(f"dedup: reading the part index from {len(list((work / 'parts').glob('*.parquet')))} shards...", flush=True)
     con.execute(f"""
       create table p as select part_id, shard, language, n_chars, licence_ok, natspec_funcs,
              exact_hash, struct_hash from read_parquet('{parts}')""")
@@ -72,13 +73,15 @@ def cmd_dedup(work: Path, threshold: float, processes: int) -> None:
       s as (select *, row_number() over (partition by struct_hash
                  order by natspec_funcs desc, n_chars desc, part_id) rn2 from e where rn = 1)
       select part_id, shard from s where rn2 = 1""")
+    print(f"dedup: {con.execute('select count(*) from p').fetchone()[0]} parts indexed", flush=True)
     n_cand = con.execute("select count(*) from cand").fetchone()[0]
     print(f"after filters + exact/structural dedup: {n_cand} parts", flush=True)
 
     # Near-dup: stream content shard by shard, keep only MinHashes in memory.
     lsh = MinHashLSH(threshold=threshold, num_perm=dedup.NUM_PERM)
     dropped: list[str] = []
-    for (shard,) in con.execute("select distinct shard from cand order by shard").fetchall():
+    shards = [r[0] for r in con.execute("select distinct shard from cand order by shard").fetchall()]
+    for i, shard in enumerate(shards, 1):
         rows = con.execute(f"""select c.part_id, x.content from cand c join read_parquet('{work}/parts/{shard}') x
                                using (part_id) order by c.part_id""").fetchall()
         with Pool(processes) as pool:
@@ -90,7 +93,7 @@ def cmd_dedup(work: Path, threshold: float, processes: int) -> None:
                 dropped.append(pid)
             else:
                 lsh.insert(pid, m)
-        print(f"near-dup {shard}: {len(dropped)} dropped so far", flush=True)
+        print(f"near-dup {i}/{len(shards)} {shard}: {len(dropped)} dropped so far", flush=True)
     con.execute("create table nd as select unnest(?::varchar[]) as part_id", [dropped])
     con.execute(f"copy (select part_id from cand anti join nd using (part_id)) to '{work}/keep_ids.parquet' (format parquet)")
     con.execute(f"copy (select part_id, 'near_dup' reason from nd) to '{work}/near_dup_ids.parquet' (format parquet)")
