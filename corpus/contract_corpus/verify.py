@@ -362,12 +362,15 @@ def check_completion(work: Path, pair: dict, completion: str) -> dict:
 # --------------------------------------------------------------------------- specs
 
 SPEC_PROMPT = """Below is a Solidity contract with one function body removed (marked FILL_ME), followed by the \
-removed body. Write the specification a developer would be given before implementing this function, as a \
-NatSpec comment body: @notice (what it does, one or two sentences), @dev (requirements and revert conditions, \
-state changes, events emitted, external calls, access control), then @param and @return lines.
+removed body. Write the short specification a developer would be given before implementing this function.
 
-Describe behaviour, not code: do not quote the body or name its local variables. Output only the NatSpec \
-lines, without the /// or /** */ markers.
+Format: NatSpec tags, each starting with @: one @notice line (what it does), one @dev paragraph (requirements and \
+revert conditions, state changes, events emitted, external calls, access control — only those that apply), then \
+@param and @return lines if it has parameters or return values. No /// or /** */ markers.
+
+Rules: at most 120 words in total. Describe required behaviour only: no security review, no opinions, no \
+remarks about what the code does not check, no gas notes. Do not quote the body, name its local variables, or \
+copy literal addresses or magic numbers unless the behaviour depends on them.
 
 Contract ({solc}):
 ```solidity
@@ -425,16 +428,17 @@ def outline(context: str, max_chars: int) -> str:
 
 
 def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int,
-                      max_context_chars: int, max_tokens: int = 1024, thinking: bool = False) -> None:
+                      max_context_chars: int, max_tokens: int = 1024, thinking: bool = False,
+                      min_body_lines: int = 4) -> None:
     """One request per distinct undocumented body (bodies that already have NatSpec elsewhere are skipped)."""
     con = duckdb.connect()
     pairs = f"read_parquet('{work}/verify/pairs/*.parquet', union_by_name=true)"
     rows = con.execute(f"""select arg_min(pair_id, pair_id), any_value(solc), arg_min(context, pair_id),
                                   arg_min(signature, pair_id), arg_min(body, pair_id)
-                           from {pairs} where natspec is null
+                           from {pairs} where natspec is null and body_lines >= {min_body_lines}
                              and body_hash not in (select body_hash from {pairs} where natspec is not null)
                            group by body_hash order by 1""").fetchall()
-    print(f"{len(rows)} distinct undocumented bodies")
+    print(f"{len(rows)} distinct undocumented bodies with >= {min_body_lines} lines")
     if limit and limit < len(rows):
         rows = random.Random(seed).sample(rows, limit)
     n_chars = 0
@@ -575,6 +579,7 @@ def main(argv=None):
     a.add_argument("--model", default="claude-haiku-5-5"); a.add_argument("--limit", type=int)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--max-context-chars", type=int, default=3500)
     a.add_argument("--max-tokens", type=int, default=1024); a.add_argument("--thinking", action="store_true")
+    a.add_argument("--min-body-lines", type=int, default=4, help="skip one-statement bodies (3 lines incl. braces)")
     a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+"); a.add_argument("--name", required=True)
     a = sub.add_parser("audit"); a.add_argument("--out", required=True); a.add_argument("--n", type=int, default=200)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--spec-runs", nargs="*", default=[])
@@ -592,7 +597,7 @@ def main(argv=None):
     elif x.cmd == "pairs":
         cmd_pairs(w, x.limit, x.seed, x.batch, x.processes)
     elif x.cmd == "spec-requests":
-        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed, x.max_context_chars, x.max_tokens, x.thinking)
+        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed, x.max_context_chars, x.max_tokens, x.thinking, x.min_body_lines)
     elif x.cmd == "spec-ingest":
         cmd_spec_ingest(w, x.results, x.name)
     elif x.cmd == "audit":
