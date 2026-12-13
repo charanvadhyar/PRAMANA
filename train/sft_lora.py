@@ -32,11 +32,13 @@ from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer, TrainerC
 IGNORE = -100
 
 
-def load_jsonl(path: str, limit: int | None, seed: int) -> list[dict]:
+def load_jsonl(path: str, limit: int | None, seed: int) -> tuple[list[dict], int]:
+    """Rows (a random subset of `limit` if given) and the file's total row count."""
     rows = [json.loads(line) for line in open(path)]
-    if limit and limit < len(rows):
+    total = len(rows)
+    if limit and limit < total:
         rows = random.Random(seed).sample(rows, limit)
-    return rows
+    return rows, total
 
 
 def encode(tok, messages: list[dict], max_len: int) -> dict | None:
@@ -52,7 +54,9 @@ def encode(tok, messages: list[dict], max_len: int) -> dict | None:
 
 def build(tok, rows: list[dict], max_len: int) -> tuple[Dataset, dict]:
     out, dropped = [], 0
-    for r in rows:
+    for i, r in enumerate(rows):
+        if i and i % 20000 == 0:
+            print(f"tokenised {i}/{len(rows)}", flush=True)
         e = encode(tok, r["messages"], max_len)
         if e is None:
             dropped += 1
@@ -157,9 +161,14 @@ def main():
         tok.pad_token = tok.eos_token
 
     t = time.time()
-    train_ds, train_info = build(tok, load_jsonl(x.train, x.limit, x.seed), x.max_len)
-    val_ds = build(tok, load_jsonl(x.val, 2000, x.seed), x.max_len)[0] if x.val else None
+    rows, total_rows = load_jsonl(x.train, x.limit, x.seed)
+    print(f"loaded {len(rows)} of {total_rows} training examples", flush=True)
+    train_ds, train_info = build(tok, rows, x.max_len)
+    val_ds = build(tok, load_jsonl(x.val, 2000, x.seed)[0], x.max_len)[0] if x.val else None
+    # with --limit, project the cost of an epoch over the whole file, not just the subset
+    train_info["epoch_tokens_full_file"] = round(train_info["tokens"] * total_rows / len(rows))
     print(f"data: {train_info} (tokenised in {time.time() - t:.0f}s)", flush=True)
+    print(f"loading {x.model} ...", flush=True)
 
     kw = dict(dtype=torch.bfloat16, attn_implementation="sdpa")
     if x.qlora:
@@ -180,7 +189,7 @@ def main():
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
     model.print_trainable_parameters()
 
-    epoch_tokens = train_info["tokens"]
+    epoch_tokens = train_info["epoch_tokens_full_file"]
     meter = Throughput(epoch_tokens, x.usd_per_hour, world)
     total_steps = x.benchmark_steps or math.ceil(len(train_ds) / (x.batch * x.grad_accum * world) * x.epochs)
     targs = dict(
