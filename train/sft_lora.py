@@ -13,7 +13,8 @@ Several GPUs (one node):
   torchrun --nproc_per_node 4 train/sft_lora.py ...same args...
 
 Checkpoints go to --out and, with --hub-repo, to a private Hugging Face repo (needs HF_TOKEN),
-so a lost Colab/Space session can resume with --resume.
+so a lost Colab session can pick up again: rerun the same command and it resumes from the
+last checkpoint in --out. Use --cache-dir on Drive to skip re-tokenising.
 """
 from __future__ import annotations
 
@@ -52,19 +53,42 @@ def encode(tok, messages: list[dict], max_len: int) -> dict | None:
     return {"input_ids": f_ids, "labels": [IGNORE] * len(p_ids) + f_ids[len(p_ids):]}
 
 
-def build(tok, rows: list[dict], max_len: int) -> tuple[Dataset, dict]:
+def build(tok, rows: list[dict], max_len: int, chunk: int = 2000) -> tuple[Dataset, dict]:
+    """Batch-tokenise (the fast tokenizer runs each batch in parallel); same result as encode()."""
     out, dropped = [], 0
-    for i, r in enumerate(rows):
-        if i and i % 20000 == 0:
-            print(f"tokenised {i}/{len(rows)}", flush=True)
-        e = encode(tok, r["messages"], max_len)
-        if e is None:
-            dropped += 1
-        else:
-            out.append(e)
+    for i in range(0, len(rows), chunk):
+        part = [r["messages"] for r in rows[i:i + chunk]]
+        prompts = [tok.apply_chat_template(m[:-1], tokenize=False, add_generation_prompt=True) for m in part]
+        fulls = [tok.apply_chat_template(m, tokenize=False) for m in part]
+        P = tok(prompts, add_special_tokens=False)["input_ids"]
+        F = tok(fulls, add_special_tokens=False)["input_ids"]
+        for p_ids, f_ids in zip(P, F):
+            if len(f_ids) > max_len or f_ids[:len(p_ids)] != p_ids:
+                dropped += 1
+            else:
+                out.append({"input_ids": f_ids, "labels": [IGNORE] * len(p_ids) + f_ids[len(p_ids):]})
+        print(f"tokenised {min(i + chunk, len(rows))}/{len(rows)}", flush=True)
     n_tok = sum(len(e["input_ids"]) for e in out)
-    n_tgt = sum(sum(1 for x in e["labels"] if x != IGNORE) for e in out)
+    n_tgt = sum(len(e["input_ids"]) - e["labels"].count(IGNORE) for e in out)
     return Dataset.from_list(out), dict(examples=len(out), dropped_too_long=dropped, tokens=n_tok, target_tokens=n_tgt)
+
+
+def cached_build(tok, path: str, limit, seed, max_len, model, cache_root: str | None) -> tuple[Dataset, dict, int]:
+    """Tokenise once and keep the result (e.g. on Drive) so a restarted session skips it."""
+    import hashlib
+    key = hashlib.sha1(f"{os.path.abspath(path)}|{os.path.getsize(path)}|{limit}|{seed}|{max_len}|{model}".encode()).hexdigest()[:12]
+    d = os.path.join(cache_root, f"tok_{os.path.basename(path)}_{key}") if cache_root else None
+    if d and os.path.exists(os.path.join(d, "info.json")):
+        info = json.load(open(os.path.join(d, "info.json")))
+        print(f"using tokenised cache {d}", flush=True)
+        return Dataset.load_from_disk(d), info["info"], info["total_rows"]
+    rows, total = load_jsonl(path, limit, seed)
+    print(f"loaded {len(rows)} of {total} examples from {path}", flush=True)
+    ds, info = build(tok, rows, max_len)
+    if d:
+        ds.save_to_disk(d)
+        json.dump(dict(info=info, total_rows=total), open(os.path.join(d, "info.json"), "w"))
+    return ds, info, total
 
 
 class Collator:
@@ -151,8 +175,8 @@ def main():
     ap.add_argument("--usd-per-hour", type=float, help="GPU price, for the cost projection")
     ap.add_argument("--save-steps", type=int, default=500)
     ap.add_argument("--hub-repo", help="private HF repo for checkpoints (needs HF_TOKEN)")
-    ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cache-dir", help="keep tokenised data here (e.g. on Drive) to skip tokenising after a restart")
     x = ap.parse_args()
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -161,12 +185,11 @@ def main():
         tok.pad_token = tok.eos_token
 
     t = time.time()
-    rows, total_rows = load_jsonl(x.train, x.limit, x.seed)
-    print(f"loaded {len(rows)} of {total_rows} training examples", flush=True)
-    train_ds, train_info = build(tok, rows, x.max_len)
-    val_ds = build(tok, load_jsonl(x.val, 2000, x.seed)[0], x.max_len)[0] if x.val else None
+    train_ds, train_info, total_rows = cached_build(tok, x.train, x.limit, x.seed, x.max_len, x.model, x.cache_dir)
+    val_ds = cached_build(tok, x.val, 2000, x.seed, x.max_len, x.model, x.cache_dir)[0] if x.val else None
     # with --limit, project the cost of an epoch over the whole file, not just the subset
-    train_info["epoch_tokens_full_file"] = round(train_info["tokens"] * total_rows / len(rows))
+    n_used = train_info["examples"] + train_info["dropped_too_long"]
+    train_info["epoch_tokens_full_file"] = round(train_info["tokens"] * total_rows / n_used)
     print(f"data: {train_info} (tokenised in {time.time() - t:.0f}s)", flush=True)
     print(f"loading {x.model} ...", flush=True)
 
@@ -216,7 +239,11 @@ def main():
     trainer = CountingTrainer(model=model, args=args, train_dataset=train_ds, eval_dataset=val_ds,
                               data_collator=Collator(tok.pad_token_id), callbacks=[meter])
     trainer.meter = meter
-    trainer.train(resume_from_checkpoint=True if x.resume else None)
+    from transformers.trainer_utils import get_last_checkpoint
+    last = get_last_checkpoint(x.out) if os.path.isdir(x.out) else None
+    if last:
+        print(f"resuming from {last}", flush=True)
+    trainer.train(resume_from_checkpoint=last)
 
     r = meter.report(trainer.state)
     if trainer.is_world_process_zero():

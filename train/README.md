@@ -15,5 +15,8 @@ python train/sft_lora.py --train data/sft/train.jsonl --val data/sft/val.jsonl -
 torchrun --nproc_per_node 4 train/sft_lora.py ...same args...
 ```
 
+On Colab, point `--out` and `--cache-dir` at Drive: if the session dies, rerunning the same
+command resumes from the last checkpoint and reuses the tokenised data.
+
 `throughput.json` in the output folder records tokens/s across all GPUs, peak memory and the
 projected hours (and dollars, with `--usd-per-hour`) for one epoch of the given training file.
