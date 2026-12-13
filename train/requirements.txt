@@ -1,0 +1,6 @@
+torch>=2.3
+transformers>=4.56
+peft>=0.12
+accelerate>=1.0
+datasets>=2.20
+bitsandbytes>=0.43   # only for --qlora
