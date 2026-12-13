@@ -59,10 +59,14 @@ reference body. The same splice-and-recompile check scores model outputs later
 python -m contract_corpus.verify link    --work data/work        # map files to compilations, fetch settings (column reads, no bytecode)
 python -m contract_corpus.verify sources --work data/work --raw 'data/raw/sources/*.parquet'
 python -m contract_corpus.verify pairs   --work data/work --limit 50000   # recompile a sample of compilations
-python -m contract_corpus.verify spec-requests --work data/work --out requests.jsonl [--format bedrock]
-#   ... run the batch (Anthropic Message Batches or Bedrock batch), then:
-python -m contract_corpus.verify spec-ingest --work data/work results.jsonl
-python -m contract_corpus.verify sft --work data/work --out data/sft    # train.jsonl / val.jsonl, chat format
+python -m contract_corpus.verify audit   --work data/work --out data/audit          # 200 NatSpec pairs to hand-check
+# LLM specs for undocumented functions (one request per distinct body; contract shown as an outline)
+python -m contract_corpus.verify spec-requests --work data/work --out haiku.jsonl --model claude-haiku-5-5 [--limit N]
+python scripts/batch_specs.py estimate haiku.jsonl                    # cost estimate, sends nothing
+python scripts/batch_specs.py submit   haiku.jsonl --run haiku --yes  # needs ANTHROPIC_API_KEY
+python scripts/batch_specs.py download haiku.batches.json --out haiku.results.jsonl
+python -m contract_corpus.verify spec-ingest --work data/work haiku.results.jsonl --name haiku
+python -m contract_corpus.verify sft --work data/work --out data/sft [--spec-run haiku]   # train.jsonl / val.jsonl, chat format
 ```
 
 Functions with NatSpec use it as the spec; the rest get an LLM-written spec. Pairs are

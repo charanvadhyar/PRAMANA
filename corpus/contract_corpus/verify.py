@@ -10,9 +10,11 @@ The same recompile-with-a-spliced-body check verifies model outputs later.
   python -m contract_corpus.verify link    --work W        # pick compilations, fetch settings
   python -m contract_corpus.verify sources --work W --raw '/content/raw/*.parquet'
   python -m contract_corpus.verify pairs   --work W [--limit 50000]
-  python -m contract_corpus.verify spec-requests --work W --out requests.jsonl [--format bedrock]
-  python -m contract_corpus.verify spec-ingest   --work W results.jsonl [...]
-  python -m contract_corpus.verify sft     --work W --out W/sft
+  python -m contract_corpus.verify audit   --work W --out W/audit [--spec-runs haiku sonnet]
+  python -m contract_corpus.verify spec-requests --work W --out requests.jsonl --model claude-haiku-5-5 [--limit N]
+  python scripts/batch_specs.py submit requests.jsonl ...      # Anthropic Message Batches (see script)
+  python -m contract_corpus.verify spec-ingest   --work W results.jsonl --name haiku
+  python -m contract_corpus.verify sft     --work W --out W/sft [--spec-run haiku]
 
 Outputs live in W/verify/.
 """
@@ -378,24 +380,78 @@ Function `{signature}` body:
 ```"""
 
 
-def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int) -> None:
+_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_MEMBER_WITH_BODY = re.compile(r"\b(function|modifier|constructor|fallback|receive)\b")
+
+
+def outline(context: str, max_chars: int) -> str:
+    """Shrink a contract context for the spec writer: drop comments and collapse every
+    function/modifier body except the FILL_ME one to `{ ... }`. State variables, structs,
+    events and all signatures stay. Truncated to max_chars as a last resort."""
+    src = _COMMENT.sub("", context.replace(HOLE, "\0"))
+    out, depth, i, seg_start = [], 0, 0, 0
+    while i < len(src):
+        ch = src[i]
+        if ch == "{":
+            seg = src[seg_start:i]
+            if depth == 1 and _MEMBER_WITH_BODY.search(seg):
+                j, d = i, 0          # skip the whole member body
+                while j < len(src):
+                    d += src[j] == "{"
+                    d -= src[j] == "}"
+                    j += 1
+                    if d == 0:
+                        break
+                out.append(src[seg_start:i] + "{ ... }")
+                i = seg_start = j
+                continue
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == ";" and depth <= 1:
+            out.append(src[seg_start:i + 1])
+            seg_start = i + 1
+        i += 1
+        if ch in "{}":
+            out.append(src[seg_start:i])
+            seg_start = i
+    out.append(src[seg_start:])
+    text = re.sub(r"\n\s*\n+", "\n", "".join(out)).replace("\0", HOLE).strip()
+    if len(text) > max_chars:  # keep the part around the hole
+        k = text.find(HOLE)
+        lo = max(0, min(k - max_chars // 2, len(text) - max_chars))
+        text = ("// ...\n" if lo else "") + text[lo:lo + max_chars] + ("\n// ..." if lo + max_chars < len(text) else "")
+    return text
+
+
+def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int,
+                      max_context_chars: int) -> None:
+    """One request per distinct undocumented body (bodies that already have NatSpec elsewhere are skipped)."""
     con = duckdb.connect()
-    rows = con.execute(f"""select pair_id, solc, context, signature, body from read_parquet('{work}/verify/pairs/*.parquet', union_by_name=true)
-                           where natspec is null""").fetchall()
+    pairs = f"read_parquet('{work}/verify/pairs/*.parquet', union_by_name=true)"
+    rows = con.execute(f"""select arg_min(pair_id, pair_id), any_value(solc), arg_min(context, pair_id),
+                                  arg_min(signature, pair_id), arg_min(body, pair_id)
+                           from {pairs} where natspec is null
+                             and body_hash not in (select body_hash from {pairs} where natspec is not null)
+                           group by body_hash order by 1""").fetchall()
+    print(f"{len(rows)} distinct undocumented bodies")
     if limit and limit < len(rows):
         rows = random.Random(seed).sample(rows, limit)
+    n_chars = 0
     with open(out, "w") as f:
         for pid, solc, context, sig, body in rows:
-            msg = [{"role": "user", "content": SPEC_PROMPT.format(solc=solc, context=context, signature=sig, body=body)}]
+            text = SPEC_PROMPT.format(solc=solc, context=outline(context, max_context_chars), signature=sig, body=body)
+            n_chars += len(text)
+            msg = [{"role": "user", "content": text}]
             if fmt == "bedrock":
                 rec = dict(recordId=pid, modelInput=dict(anthropic_version="bedrock-2023-05-31", max_tokens=600, messages=msg))
             else:
                 rec = dict(custom_id=pid, params=dict(model=model, max_tokens=600, messages=msg))
             f.write(json.dumps(rec) + "\n")
-    print(f"wrote {len(rows)} requests to {out}")
+    print(f"wrote {len(rows)} requests to {out} (~{n_chars / 3.3 / 1e6:.1f}M input tokens)")
 
 
-def cmd_spec_ingest(work: Path, results: list[str]) -> None:
+def cmd_spec_ingest(work: Path, results: list[str], name: str) -> None:
     got = []
     for p in results:
         for line in open(p):
@@ -407,11 +463,52 @@ def cmd_spec_ingest(work: Path, results: list[str]) -> None:
                 msg = r["result"].get("message") if r.get("result", {}).get("type") == "succeeded" else None
             text = "".join(c.get("text", "") for c in (msg or {}).get("content", [])).strip()
             if text:
-                got.append(dict(pair_id=pid, llm_spec=text))
+                got.append(dict(pair_id=pid, llm_spec=text, spec_run=name))
     dest = work / "verify" / "llm_specs"
     dest.mkdir(exist_ok=True)
-    pq.write_table(pa.Table.from_pylist(got), dest / f"specs_{len(list(dest.glob('*.parquet'))):04d}.parquet")
-    print(f"ingested {len(got)} specs")
+    pq.write_table(pa.Table.from_pylist(got), dest / f"{name}.parquet")
+    print(f"ingested {len(got)} specs as run '{name}'")
+
+
+# --------------------------------------------------------------------------- audit
+
+def cmd_audit(work: Path, out: Path, n: int, seed: int, spec_runs: list[str]) -> None:
+    """Write a readable sample for hand checking, plus a CSV to record verdicts.
+
+    Without --spec-runs: n random NatSpec pairs. With runs: n pairs that every run covered,
+    each run's spec shown side by side."""
+    v = work / "verify"
+    con = duckdb.connect()
+    pairs = f"read_parquet('{v}/pairs/*.parquet', union_by_name=true)"
+    if spec_runs:
+        runs = ", ".join(f"'{r}'" for r in spec_runs)
+        ids = con.execute(f"""select pair_id from read_parquet('{v}/llm_specs/*.parquet', union_by_name=true)
+                              where spec_run in ({runs}) group by 1 having count(distinct spec_run) = {len(spec_runs)}""").fetchall()
+        specs = {}
+        for pid, run, spec in con.execute(f"""select pair_id, spec_run, llm_spec from read_parquet('{v}/llm_specs/*.parquet',
+                                              union_by_name=true) where spec_run in ({runs})""").fetchall():
+            specs.setdefault(pid, {})[run] = spec
+    else:
+        ids = con.execute(f"select pair_id from {pairs} where natspec is not null").fetchall()
+    ids = sorted(random.Random(seed).sample([i[0] for i in ids], min(n, len(ids))))
+    rel = con.execute(f"select * from {pairs} where pair_id in (select unnest(?::varchar[]))", [ids])
+    cols = [d[0] for d in rel.description]
+    rows = [dict(zip(cols, r)) for r in rel.fetchall()]
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "audit.md", "w") as md, open(out / "audit.csv", "w") as csv:
+        heads = [f"spec_ok_{r}" for r in spec_runs] or ["spec_ok"]
+        csv.write("n,pair_id,contract,function," + ",".join(heads) + ",context_ok,notes\n")
+        for k, r in enumerate(rows, 1):
+            md.write(f"## {k}. `{r['contract']}.{r['function']}`  ({r['pair_id']}, solc {r['solc']}, {r['body_lines']} lines)\n\n")
+            if spec_runs:
+                for run in spec_runs:
+                    md.write(f"**Spec — {run}:**\n\n```\n{specs[r['pair_id']][run]}\n```\n\n")
+            else:
+                md.write(f"**Spec (NatSpec):**\n\n```\n{r['natspec']}\n```\n\n")
+            md.write(f"**Signature:** `{' '.join(r['signature'].split())}`\n\n**Reference body:**\n\n```solidity\n{r['body']}\n```\n\n")
+            md.write(f"<details><summary>Context ({len(r['context'])} chars)</summary>\n\n```solidity\n{r['context']}\n```\n</details>\n\n---\n\n")
+            csv.write(f"{k},{r['pair_id']},{r['contract']},{r['function']}," + ",".join("" for _ in heads) + ",,\n")
+    print(f"wrote {len(rows)} pairs to {out}/audit.md and a verdict sheet {out}/audit.csv")
 
 
 # --------------------------------------------------------------------------- sft
@@ -425,13 +522,17 @@ def to_messages(r: dict, spec: str) -> list[dict]:
             {"role": "assistant", "content": f"```solidity\n{r['body']}\n```"}]
 
 
-def cmd_sft(work: Path, out: Path, val_pct: int) -> None:
+def cmd_sft(work: Path, out: Path, val_pct: int, spec_run: str | None) -> None:
+    """NatSpec pairs, plus LLM-spec pairs from one named spec run if given. One example per body."""
     v = work / "verify"
     con = duckdb.connect()
-    spec_src = f"read_parquet('{v}/llm_specs/*.parquet', union_by_name=true)" if list((v / "llm_specs").glob("*.parquet")) else \
-        "(select null::varchar pair_id, null::varchar llm_spec where false)"
+    if spec_run:
+        spec_src = f"(select pair_id, llm_spec from read_parquet('{v}/llm_specs/*.parquet', union_by_name=true) where spec_run = '{spec_run}')"
+    else:
+        spec_src = "(select null::varchar pair_id, null::varchar llm_spec where false)"
     q = f"""select p.*, s.llm_spec from read_parquet('{v}/pairs/*.parquet', union_by_name=true) p left join {spec_src} s using (pair_id)
-            where p.natspec is not null or s.llm_spec is not null"""
+            where p.natspec is not null or s.llm_spec is not null
+            order by p.natspec is null, p.pair_id"""   # NatSpec first, so it wins a duplicate body
     rel = con.execute(q)
     cols = [d[0] for d in rel.description]
     out.mkdir(parents=True, exist_ok=True)
@@ -448,7 +549,7 @@ def cmd_sft(work: Path, out: Path, val_pct: int) -> None:
                 rec = dict(messages=to_messages(r, r["natspec"] or r["llm_spec"]),
                            meta={k: r[k] for k in ("pair_id", "compilation_id", "path", "source_hash", "contract",
                                                    "function", "solc", "spdx", "licence_class", "body_lines")}
-                           | {"spec_from": spec_from})
+                           | {"spec_from": spec_from, "spec_run": spec_run if spec_from == "llm" else None})
                 # split by source file so no file contributes to both sides
                 split = "val" if int(r["source_hash"][-4:], 16) % 100 < val_pct else "train"
                 (va if split == "val" else tr).write(json.dumps(rec) + "\n")
@@ -468,11 +569,14 @@ def main(argv=None):
     a.add_argument("--batch", type=int, default=2000); a.add_argument("--processes", type=int, default=os.cpu_count() or 4)
     a = sub.add_parser("spec-requests"); a.add_argument("--out", required=True)
     a.add_argument("--format", choices=["anthropic", "bedrock"], default="anthropic")
-    a.add_argument("--model", default="claude-sonnet-4-5"); a.add_argument("--limit", type=int)
-    a.add_argument("--seed", type=int, default=0)
-    a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+")
+    a.add_argument("--model", default="claude-haiku-5-5"); a.add_argument("--limit", type=int)
+    a.add_argument("--seed", type=int, default=0); a.add_argument("--max-context-chars", type=int, default=3500)
+    a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+"); a.add_argument("--name", required=True)
+    a = sub.add_parser("audit"); a.add_argument("--out", required=True); a.add_argument("--n", type=int, default=200)
+    a.add_argument("--seed", type=int, default=0); a.add_argument("--spec-runs", nargs="*", default=[])
     sub.add_parser("summary")
     a = sub.add_parser("sft"); a.add_argument("--out", required=True); a.add_argument("--val-pct", type=int, default=2)
+    a.add_argument("--spec-run", help="also include LLM-spec pairs from this spec run")
     for p in sub.choices.values():
         p.add_argument("--work", required=True)
     x = ap.parse_args(argv)
@@ -484,13 +588,15 @@ def main(argv=None):
     elif x.cmd == "pairs":
         cmd_pairs(w, x.limit, x.seed, x.batch, x.processes)
     elif x.cmd == "spec-requests":
-        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed)
+        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed, x.max_context_chars)
     elif x.cmd == "spec-ingest":
-        cmd_spec_ingest(w, x.results)
+        cmd_spec_ingest(w, x.results, x.name)
+    elif x.cmd == "audit":
+        cmd_audit(w, Path(x.out), x.n, x.seed, x.spec_runs)
     elif x.cmd == "summary":
         cmd_summary(w)
     elif x.cmd == "sft":
-        cmd_sft(w, Path(x.out), x.val_pct)
+        cmd_sft(w, Path(x.out), x.val_pct, x.spec_run)
 
 
 if __name__ == "__main__":
