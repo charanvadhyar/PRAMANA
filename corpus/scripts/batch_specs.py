@@ -27,7 +27,7 @@ BATCH_PRICE = {
 }
 CHARS_PER_TOKEN = 3.3      # Solidity + English prompt; conservative
 OUT_TOKENS_EST = 250       # a NatSpec spec is usually 120-300 tokens
-MAX_PER_BATCH = 50_000     # API limit is 100,000 requests / 256 MB per batch
+MAX_PER_BATCH = 30_000     # API limit is 100,000 requests or 256 MB per batch; ~5 KB per request here
 
 
 def load(path: str) -> list[dict]:
