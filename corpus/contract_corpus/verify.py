@@ -529,7 +529,8 @@ def to_messages(r: dict, spec: str) -> list[dict]:
             {"role": "assistant", "content": f"```solidity\n{r['body']}\n```"}]
 
 
-def cmd_sft(work: Path, out: Path, val_pct: int, spec_run: str | None) -> None:
+def cmd_sft(work: Path, out: Path, val_pct: int, spec_run: str | None, context: str = "full",
+            max_context_chars: int = 6000) -> None:
     """NatSpec pairs, plus LLM-spec pairs from one named spec run if given. One example per body."""
     v = work / "verify"
     con = duckdb.connect()
@@ -553,6 +554,8 @@ def cmd_sft(work: Path, out: Path, val_pct: int, spec_run: str | None) -> None:
                     continue
                 seen.add(r["body_hash"])
                 spec_from = "natspec" if r["natspec"] else "llm"
+                if context == "outline":  # other function bodies collapsed, comments dropped
+                    r["context"] = outline(r["context"], max_context_chars)
                 rec = dict(messages=to_messages(r, r["natspec"] or r["llm_spec"]),
                            meta={k: r[k] for k in ("pair_id", "compilation_id", "path", "source_hash", "contract",
                                                    "function", "solc", "spdx", "licence_class", "body_lines")}
@@ -586,6 +589,9 @@ def main(argv=None):
     sub.add_parser("summary")
     a = sub.add_parser("sft"); a.add_argument("--out", required=True); a.add_argument("--val-pct", type=int, default=2)
     a.add_argument("--spec-run", help="also include LLM-spec pairs from this spec run")
+    a.add_argument("--context", choices=["full", "outline"], default="full",
+                   help="outline: collapse other function bodies and drop comments (shorter, cheaper to train)")
+    a.add_argument("--max-context-chars", type=int, default=6000, help="cap for --context outline")
     for p in sub.choices.values():
         p.add_argument("--work", required=True)
     x = ap.parse_args(argv)
@@ -605,7 +611,7 @@ def main(argv=None):
     elif x.cmd == "summary":
         cmd_summary(w)
     elif x.cmd == "sft":
-        cmd_sft(w, Path(x.out), x.val_pct, x.spec_run)
+        cmd_sft(w, Path(x.out), x.val_pct, x.spec_run, x.context, x.max_context_chars)
 
 
 if __name__ == "__main__":
