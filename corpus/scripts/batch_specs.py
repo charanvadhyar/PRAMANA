@@ -87,15 +87,27 @@ def main():
             print(bid, b.processing_status, b.request_counts.model_dump())
     elif x.cmd == "download":
         c = client()
-        n = 0
+        n, model = 0, json.loads(Path(x.ids).read_text()).get("model")
+        use, stops, empty = {"input_tokens": 0, "output_tokens": 0}, {}, 0
         with open(x.out, "w") as f:
             for bid in json.loads(Path(x.ids).read_text())["batches"]:
                 if c.messages.batches.retrieve(bid).processing_status != "ended":
                     sys.exit(f"batch {bid} has not ended yet; check status later")
                 for r in c.messages.batches.results(bid):
-                    f.write(json.dumps(r.model_dump(mode="json")) + "\n")
+                    d = r.model_dump(mode="json")
+                    f.write(json.dumps(d) + "\n")
                     n += 1
+                    msg = (d.get("result") or {}).get("message") or {}
+                    for k in use:
+                        use[k] += (msg.get("usage") or {}).get(k) or 0
+                    stops[msg.get("stop_reason")] = stops.get(msg.get("stop_reason"), 0) + 1
+                    empty += not "".join(b.get("text") or "" for b in msg.get("content") or []).strip()
+        pin, pout = BATCH_PRICE.get(model, (float("nan"), float("nan")))
+        usd = use["input_tokens"] / 1e6 * pin + use["output_tokens"] / 1e6 * pout
         print(f"wrote {n} results to {x.out}")
+        print(f"usage: {use['input_tokens']:,} input + {use['output_tokens']:,} output tokens ≈ ${usd:.2f} actual "
+              f"(avg {use['output_tokens'] / max(n, 1):.0f} output tokens/request)")
+        print(f"stop reasons: {stops}; results with no text: {empty}")
 
 
 if __name__ == "__main__":

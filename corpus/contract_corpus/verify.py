@@ -425,7 +425,7 @@ def outline(context: str, max_chars: int) -> str:
 
 
 def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int,
-                      max_context_chars: int) -> None:
+                      max_context_chars: int, max_tokens: int = 1024, thinking: bool = False) -> None:
     """One request per distinct undocumented body (bodies that already have NatSpec elsewhere are skipped)."""
     con = duckdb.connect()
     pairs = f"read_parquet('{work}/verify/pairs/*.parquet', union_by_name=true)"
@@ -444,9 +444,12 @@ def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | 
             n_chars += len(text)
             msg = [{"role": "user", "content": text}]
             if fmt == "bedrock":
-                rec = dict(recordId=pid, modelInput=dict(anthropic_version="bedrock-2023-05-31", max_tokens=600, messages=msg))
+                rec = dict(recordId=pid, modelInput=dict(anthropic_version="bedrock-2023-05-31", max_tokens=max_tokens, messages=msg))
             else:
-                rec = dict(custom_id=pid, params=dict(model=model, max_tokens=600, messages=msg))
+                params = dict(model=model, max_tokens=max_tokens, messages=msg)
+                if not thinking:  # a spec needs no reasoning pass; thinking tokens are billed as output
+                    params["thinking"] = {"type": "disabled"}
+                rec = dict(custom_id=pid, params=params)
             f.write(json.dumps(rec) + "\n")
     print(f"wrote {len(rows)} requests to {out} (~{n_chars / 3.3 / 1e6:.1f}M input tokens)")
 
@@ -571,6 +574,7 @@ def main(argv=None):
     a.add_argument("--format", choices=["anthropic", "bedrock"], default="anthropic")
     a.add_argument("--model", default="claude-haiku-5-5"); a.add_argument("--limit", type=int)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--max-context-chars", type=int, default=3500)
+    a.add_argument("--max-tokens", type=int, default=1024); a.add_argument("--thinking", action="store_true")
     a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+"); a.add_argument("--name", required=True)
     a = sub.add_parser("audit"); a.add_argument("--out", required=True); a.add_argument("--n", type=int, default=200)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--spec-runs", nargs="*", default=[])
@@ -588,7 +592,7 @@ def main(argv=None):
     elif x.cmd == "pairs":
         cmd_pairs(w, x.limit, x.seed, x.batch, x.processes)
     elif x.cmd == "spec-requests":
-        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed, x.max_context_chars)
+        cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed, x.max_context_chars, x.max_tokens, x.thinking)
     elif x.cmd == "spec-ingest":
         cmd_spec_ingest(w, x.results, x.name)
     elif x.cmd == "audit":
