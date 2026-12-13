@@ -291,6 +291,24 @@ def _work_one(job: dict) -> tuple[dict, list[dict]]:
     return status, pairs
 
 
+def _table(rows: list[dict]) -> pa.Table:
+    """Arrow table with all-null columns typed as string (a NULL-typed column breaks multi-file reads)."""
+    t = pa.Table.from_pylist(rows)
+    return t.cast(pa.schema([f.with_type(pa.string()) if pa.types.is_null(f.type) else f for f in t.schema]))
+
+
+def cmd_summary(work: Path) -> None:
+    v = work / "verify"
+    con = duckdb.connect()
+    st = con.execute(f"""select ok, coalesce(regexp_extract(error, '^(\\w+)', 1), '') e, count(*)
+                         from read_parquet('{v}/status/*.parquet', union_by_name=true) group by all order by 3 desc""").fetchall()
+    print("compile status:", st)
+    print(con.execute(f"""select count(*) pairs, count(natspec) with_natspec, count(distinct body_hash) unique_bodies,
+                            count(distinct compilation_id) compilations, round(avg(body_lines), 1) avg_body_lines,
+                            median(length(context)) median_context_chars
+                            from read_parquet('{v}/pairs/*.parquet', union_by_name=true)""").df().to_string(index=False))
+
+
 def cmd_pairs(work: Path, limit: int | None, seed: int, batch: int, processes: int) -> None:
     v = work / "verify"
     con = duckdb.connect()
@@ -318,13 +336,11 @@ def cmd_pairs(work: Path, limit: int | None, seed: int, batch: int, processes: i
                 statuses.append(st)
                 pairs += ps
         if pairs:
-            pq.write_table(pa.Table.from_pylist(pairs), v / "pairs" / name, compression="zstd")
-        pq.write_table(pa.Table.from_pylist(statuses), v / "status" / name, compression="zstd")
+            pq.write_table(_table(pairs), v / "pairs" / name, compression="zstd")
+        pq.write_table(_table(statuses), v / "status" / name, compression="zstd")
         n_ok = sum(s["ok"] for s in statuses)
         print(f"{name}: compiled {n_ok}/{len(statuses)}, pairs {len(pairs)}", flush=True)
-    st = con.execute(f"""select ok, coalesce(regexp_extract(error, '^(\\w+)', 1), '') e, count(*)
-                         from read_parquet('{v}/status/*.parquet') group by all order by 3 desc""").fetchall()
-    print("status:", st)
+    cmd_summary(work)
 
 
 def check_completion(work: Path, pair: dict, completion: str) -> dict:
@@ -364,7 +380,7 @@ Function `{signature}` body:
 
 def cmd_spec_requests(work: Path, out: Path, fmt: str, model: str, limit: int | None, seed: int) -> None:
     con = duckdb.connect()
-    rows = con.execute(f"""select pair_id, solc, context, signature, body from read_parquet('{work}/verify/pairs/*.parquet')
+    rows = con.execute(f"""select pair_id, solc, context, signature, body from read_parquet('{work}/verify/pairs/*.parquet', union_by_name=true)
                            where natspec is null""").fetchall()
     if limit and limit < len(rows):
         rows = random.Random(seed).sample(rows, limit)
@@ -412,9 +428,9 @@ def to_messages(r: dict, spec: str) -> list[dict]:
 def cmd_sft(work: Path, out: Path, val_pct: int) -> None:
     v = work / "verify"
     con = duckdb.connect()
-    spec_src = f"read_parquet('{v}/llm_specs/*.parquet')" if list((v / "llm_specs").glob("*.parquet")) else \
+    spec_src = f"read_parquet('{v}/llm_specs/*.parquet', union_by_name=true)" if list((v / "llm_specs").glob("*.parquet")) else \
         "(select null::varchar pair_id, null::varchar llm_spec where false)"
-    q = f"""select p.*, s.llm_spec from read_parquet('{v}/pairs/*.parquet') p left join {spec_src} s using (pair_id)
+    q = f"""select p.*, s.llm_spec from read_parquet('{v}/pairs/*.parquet', union_by_name=true) p left join {spec_src} s using (pair_id)
             where p.natspec is not null or s.llm_spec is not null"""
     rel = con.execute(q)
     cols = [d[0] for d in rel.description]
@@ -455,6 +471,7 @@ def main(argv=None):
     a.add_argument("--model", default="claude-sonnet-4-5"); a.add_argument("--limit", type=int)
     a.add_argument("--seed", type=int, default=0)
     a = sub.add_parser("spec-ingest"); a.add_argument("results", nargs="+")
+    sub.add_parser("summary")
     a = sub.add_parser("sft"); a.add_argument("--out", required=True); a.add_argument("--val-pct", type=int, default=2)
     for p in sub.choices.values():
         p.add_argument("--work", required=True)
@@ -470,6 +487,8 @@ def main(argv=None):
         cmd_spec_requests(w, Path(x.out), x.format, x.model, x.limit, x.seed)
     elif x.cmd == "spec-ingest":
         cmd_spec_ingest(w, x.results)
+    elif x.cmd == "summary":
+        cmd_summary(w)
     elif x.cmd == "sft":
         cmd_sft(w, Path(x.out), x.val_pct)
 
