@@ -176,6 +176,8 @@ def main():
     ap.add_argument("--save-steps", type=int, default=500)
     ap.add_argument("--hub-repo", help="private HF repo for checkpoints (needs HF_TOKEN)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-grad-ckpt", action="store_true",
+                    help="keep activations instead of recomputing them: ~25-30%% faster, needs more GPU memory")
     ap.add_argument("--cache-dir", help="keep tokenised data here (e.g. on Drive) to skip tokenising after a restart")
     x = ap.parse_args()
 
@@ -220,7 +222,7 @@ def main():
         per_device_train_batch_size=x.batch, per_device_eval_batch_size=x.batch,
         gradient_accumulation_steps=x.grad_accum, learning_rate=x.lr, lr_scheduler_type="cosine",
         warmup_steps=max(1, int(0.03 * total_steps)), weight_decay=0.0, bf16=torch.cuda.is_available(), use_cpu=not torch.cuda.is_available(),
-        gradient_checkpointing=True,
+        gradient_checkpointing=not x.no_grad_ckpt,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         logging_steps=5 if x.benchmark_steps else 20, save_steps=x.save_steps, save_total_limit=2,
         eval_strategy="steps" if (val_ds is not None and not x.benchmark_steps) else "no",
@@ -247,7 +249,7 @@ def main():
 
     r = meter.report(trainer.state)
     if trainer.is_world_process_zero():
-        summary = dict(model=x.model, qlora=x.qlora, gpus=world, micro_batch=x.batch, grad_accum=x.grad_accum,
+        summary = dict(model=x.model, qlora=x.qlora, grad_ckpt=not x.no_grad_ckpt, gpus=world, micro_batch=x.batch, grad_accum=x.grad_accum,
                        max_len=x.max_len, data=train_info, throughput=r)
         print("SUMMARY " + json.dumps(summary), flush=True)
         os.makedirs(x.out, exist_ok=True)
