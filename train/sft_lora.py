@@ -208,7 +208,7 @@ def main():
 
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     if x.qlora:
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=not x.no_grad_ckpt)
     model = get_peft_model(model, LoraConfig(
         r=x.lora_r, lora_alpha=x.lora_alpha, lora_dropout=0.05, task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
