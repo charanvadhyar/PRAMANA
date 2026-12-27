@@ -222,23 +222,40 @@ def cmd_link(work: Path, max_sources: int) -> None:
 
 # --------------------------------------------------------------------------- sources
 
-def cmd_sources(work: Path, raw: str) -> None:
-    """Copy every needed source text, and the kept parts, into an indexed SQLite file."""
+def cmd_sources(work: Path, raw: str, for_sft: str | None = None) -> None:
+    """Copy every needed source text, and the kept parts, into an indexed SQLite file.
+
+    With for_sft (a train/val JSONL from `sft`), only the compilations those pairs come from:
+    enough to score generated bodies, and much smaller and faster to build."""
     v = work / "verify"
+    need = f"(select distinct h from read_parquet('{v}/comp_sources.parquet'))"
+    if for_sft:
+        cids = sorted({json.loads(line)["meta"]["compilation_id"] for line in open(for_sft)})
+        duckdb.connect().execute("select 1")  # fail early if duckdb is broken
+        need_tbl = pa.Table.from_pylist([{"compilation_id": c} for c in cids])
     db = v / "src.sqlite"
     db.unlink(missing_ok=True)
     lite = sqlite3.connect(db)
     lite.execute("create table src (h text primary key, content text)")
     lite.execute("create table kept (h text, part_idx int, n_parts int, content text, spdx text, licence_class text)")
     con = duckdb.connect()
+    if for_sft:
+        con.register("need_c", need_tbl)
+        need = f"(select distinct h from read_parquet('{v}/comp_sources.parquet') semi join need_c using (compilation_id))"
+        print(f"restricting to {len(cids)} compilations used by {for_sft}", flush=True)
     cur = con.execute(f"""select hex(r.source_hash), r.content from read_parquet('{raw}') r
-                          where hex(r.source_hash) in (select distinct h from read_parquet('{v}/comp_sources.parquet'))""")
+                          where hex(r.source_hash) in {need}""")
     n = 0
     while rows := cur.fetchmany(20_000):
         lite.executemany("insert or ignore into src values (?, ?)", rows)
         n += len(rows)
         print(f"sources: {n}", flush=True)
     # whole-file parts need no text (the file is the part); flattened files keep their kept parts
+    if not list((work / "final").glob("*.parquet")):
+        lite.execute("create index kept_h on kept(h)")
+        lite.commit()
+        print(f"src.sqlite: {n} source files (no final/ here: kept-parts table left empty)", flush=True)
+        return
     cur = con.execute(f"""select source_hash, part_idx, n_parts, case when n_parts > 1 then content end,
                           array_to_string(spdx_ids, ' '), licence_class
                           from read_parquet('{work}/final/*.parquet') where drop_reason is null""")
@@ -357,6 +374,103 @@ def check_completion(work: Path, pair: dict, completion: str) -> dict:
     sources = load_compilation(lite, files)
     sources[pair["path"]] = splice(sources[pair["path"]], pair["body_start"], pair["body_len"], completion)
     return compile_sources(version, sources, settings_for_ast(settings))
+
+
+def extract_body(completion: str) -> str | None:
+    """The function body in a model reply: the first balanced { ... } block, inside a code fence if any."""
+    m = re.search(r"```(?:solidity|sol)?\s*\n(.*?)```", completion, re.S)
+    text = m.group(1) if m else completion
+    i = text.find("{")
+    if i < 0:
+        return None
+    depth = 0
+    for j in range(i, len(text)):
+        depth += text[j] == "{"
+        depth -= text[j] == "}"
+        if depth == 0:
+            return text[i:j + 1]
+    return None
+
+
+def _check_one(job: dict) -> dict:
+    body = extract_body(job["completion"]) if job["completion"] is not None else job["reference"]
+    r = dict(pair_id=job["pair_id"], model=job["model"], sample=job["sample"], spec_from=job["spec_from"],
+             extracted=body is not None, compiles=False, exact=False, error=None)
+    if body is None:
+        r["error"] = "no_body"
+        return r
+    r["exact"] = exact_hash(body) == job["body_hash"]
+    sources = load_compilation(_LITE, job["files"])
+    if sources is None:
+        r["error"] = "missing_source"
+        return r
+    sources[job["path"]] = splice(sources[job["path"]], job["body_start"], job["body_len"], body)
+    res = compile_sources(job["version"], sources, settings_for_ast(job["settings"]))
+    r["compiles"], r["error"] = res["ok"], (res["error"] or "")[:300] or None
+    return r
+
+
+def cmd_check(work: Path, gens: list[str], out: Path, processes: int, reference: bool) -> None:
+    """Compile every generated body inside its original contract; report rates per model."""
+    v = work / "verify"
+    rows = [json.loads(line) for p in gens for line in open(p)]
+    ids = sorted({r["pair_id"] for r in rows})
+    con = duckdb.connect()
+    pairs = {r[0]: r for r in con.execute(
+        f"""select pair_id, compilation_id, path, body_start, body_len, body, body_hash
+            from read_parquet('{v}/pairs/*.parquet', union_by_name=true) where pair_id in (select unnest(?::varchar[]))""",
+        [ids]).fetchall()}
+    cids = sorted({p[1] for p in pairs.values()})
+    comp = {c: (ver, st) for c, ver, st in con.execute(
+        f"select compilation_id, version, settings from read_parquet('{v}/compilations.parquet') "
+        f"where compilation_id in (select unnest(?::varchar[]))", [cids]).fetchall()}
+    files = {}
+    for c, path, h in con.execute(f"select compilation_id, path, h from read_parquet('{v}/comp_sources.parquet') "
+                                  f"where compilation_id in (select unnest(?::varchar[]))", [cids]).fetchall():
+        files.setdefault(c, []).append((path, h))
+    if reference:  # control: the original bodies must compile, or the checker itself is wrong
+        rows += [dict(pair_id=i, model="reference", sample=0, completion=None,
+                      meta=next(r["meta"] for r in rows if r["pair_id"] == i)) for i in ids]
+    jobs = []
+    for r in rows:
+        p = pairs.get(r["pair_id"])
+        if p is None:
+            continue
+        _, cid, path, bs, bl, body, bh = p
+        jobs.append(dict(pair_id=r["pair_id"], model=r["model"], sample=r.get("sample", 0), completion=r["completion"],
+                         reference=body, body_hash=bh, path=path, body_start=bs, body_len=bl,
+                         version=comp[cid][0], settings=comp[cid][1], files=files.get(cid, []),
+                         spec_from=r.get("meta", {}).get("spec_from")))
+    print(f"checking {len(jobs)} bodies from {len({j['model'] for j in jobs})} models over {len(cids)} contracts", flush=True)
+    results = []
+    with Pool(processes, initializer=_init, initargs=(str(v / "src.sqlite"),)) as pool:
+        for k, r in enumerate(pool.imap_unordered(_check_one, jobs, chunksize=4), 1):
+            results.append(r)
+            if k % 500 == 0:
+                print(f"checked {k}/{len(jobs)}", flush=True)
+    out.mkdir(parents=True, exist_ok=True)
+    pq.write_table(_table(results), out / "check_results.parquet")
+    con.register("res", pa.Table.from_pylist(results))
+    q = """select model, coalesce(spec_from, 'all') spec_from, count(*) n,
+                  round(100 * avg(extracted::int), 1) extracted_pct,
+                  round(100 * avg(compiles::int), 1) compile_pct,
+                  round(100 * avg(exact::int), 1) exact_pct
+           from res group by grouping sets ((model), (model, spec_from)) order by model, spec_from"""
+    df = con.execute(q).df()
+    df.to_csv(out / "summary.csv", index=False)
+    print(df.to_string(index=False))
+    # pass@k over samples of one pair (unbiased estimator), when a model has several samples
+    k_rows = con.execute("""select model, pair_id, count(*) n, sum(compiles::int) c from res
+                            group by 1, 2 having count(*) > 1""").fetchall()
+    if k_rows:
+        from math import comb
+        agg = {}
+        for model, _, n, c in k_rows:
+            for k in (1, 5):
+                if k <= n:
+                    agg.setdefault((model, k), []).append(1 - comb(n - c, k) / comb(n, k))
+        for (model, k), vals in sorted(agg.items()):
+            print(f"{model}: compile pass@{k} = {100 * sum(vals) / len(vals):.1f}% over {len(vals)} pairs")
 
 
 # --------------------------------------------------------------------------- specs
@@ -575,6 +689,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("link"); a.add_argument("--max-sources", type=int, default=80)
     a = sub.add_parser("sources"); a.add_argument("--raw", required=True)
+    a.add_argument("--for-sft", help="only the compilations of the pairs in this SFT JSONL (for scoring)")
     a = sub.add_parser("pairs"); a.add_argument("--limit", type=int); a.add_argument("--seed", type=int, default=0)
     a.add_argument("--batch", type=int, default=2000); a.add_argument("--processes", type=int, default=os.cpu_count() or 4)
     a = sub.add_parser("spec-requests"); a.add_argument("--out", required=True)
@@ -587,6 +702,9 @@ def main(argv=None):
     a = sub.add_parser("audit"); a.add_argument("--out", required=True); a.add_argument("--n", type=int, default=200)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--spec-runs", nargs="*", default=[])
     sub.add_parser("summary")
+    a = sub.add_parser("check"); a.add_argument("gens", nargs="+"); a.add_argument("--out", required=True)
+    a.add_argument("--processes", type=int, default=os.cpu_count() or 4)
+    a.add_argument("--no-reference", action="store_true", help="skip the original-body control")
     a = sub.add_parser("sft"); a.add_argument("--out", required=True); a.add_argument("--val-pct", type=int, default=2)
     a.add_argument("--spec-run", help="also include LLM-spec pairs from this spec run")
     a.add_argument("--context", choices=["full", "outline"], default="full",
@@ -599,7 +717,7 @@ def main(argv=None):
     if x.cmd == "link":
         cmd_link(w, x.max_sources)
     elif x.cmd == "sources":
-        cmd_sources(w, x.raw)
+        cmd_sources(w, x.raw, x.for_sft)
     elif x.cmd == "pairs":
         cmd_pairs(w, x.limit, x.seed, x.batch, x.processes)
     elif x.cmd == "spec-requests":
@@ -608,6 +726,8 @@ def main(argv=None):
         cmd_spec_ingest(w, x.results, x.name)
     elif x.cmd == "audit":
         cmd_audit(w, Path(x.out), x.n, x.seed, x.spec_runs)
+    elif x.cmd == "check":
+        cmd_check(w, x.gens, Path(x.out), x.processes, not x.no_reference)
     elif x.cmd == "summary":
         cmd_summary(w)
     elif x.cmd == "sft":

@@ -20,3 +20,18 @@ command resumes from the last checkpoint and reuses the tokenised data.
 
 `throughput.json` in the output folder records tokens/s across all GPUs, peak memory and the
 projected hours (and dollars, with `--usd-per-hour`) for one epoch of the given training file.
+
+## Evaluation on held-out pairs
+
+`generate.py` writes completions for a fixed random sample of `val.jsonl` (same `--seed`, same
+pairs for every model); `verify check` splices each generated body into the pair's original,
+verified compilation and compiles it, reporting compile rate and exact match per model, plus a
+`reference` row (the original bodies) that must compile 100% as a control.
+
+```bash
+python train/generate.py --data data/sft/val.jsonl --out gen/base.jsonl --limit 1000
+python train/generate.py --data data/sft/val.jsonl --out gen/r2.jsonl --limit 1000 --adapter runs/r2/final
+# CPU: a source database for just these contracts, then the check
+python -m contract_corpus.verify sources --work W --raw 'raw/*.parquet' --for-sft data/sft/val.jsonl
+python -m contract_corpus.verify check --work W gen/base.jsonl gen/r2.jsonl --out results/val_check
+```
